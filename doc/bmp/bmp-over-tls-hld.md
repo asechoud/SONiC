@@ -184,11 +184,11 @@ sequenceDiagram
 |    target "prod"                                                 |
 |      collector 192.0.2.10:5000  tcp ---------------------------------> plain BMP collector
 |      collector 198.51.100.20:11019 tls                           |
-|        rendered as: bmp connect 127.0.0.1 port 50101             |
+|        rendered as: bmp connect 127.0.0.1 port 21791             |
 |              |                                                   |
 |              | plain BMP on loopback                             |
 |              v                                                   |
-|  bmp-tlsd  127.0.0.1:50101 ---- TLS 1.3, mTLS -------------------------> BMPS collector
+|  bmp-tlsd  127.0.0.1:21791 ---- TLS 1.3, mTLS -------------------------> BMPS collector
 |              |                                                   |   198.51.100.20:11019
 |              +--> STATE_DB  BMP_TLS_COLLECTOR_STATE              |
 +------------------------------------------------------------------+
@@ -201,8 +201,17 @@ identity checks and revocation. The design relies on one rule: **one loopback co
 the Initiation message first on every new session, and any TLS failure makes `bgpd` reconnect and
 resync.
 
-`bmp-tlsd` does not retry on its own. When the TLS side fails, it closes the loopback connection, and
-`bgpd` retries with the collector's `min-retry`/`max-retry` timers. Retry policy stays in one place.
+`bmp-tlsd` never connects to a collector on its own; every attempt starts with a connection from
+`bgpd`. FRR resets its retry timer to `min-retry` whenever its TCP connect succeeds, and a connect to
+the loopback relay always succeeds. If `bmp-tlsd` only closed the loopback connection after a
+collector failure, `bgpd` would retry every `min-retry` and never back off towards `max-retry`.
+
+So after a collector-side failure, `bmp-tlsd` puts that collector into **hold-down**: it stops
+listening on the relay port but keeps the port bound. A bound port with no listener refuses new
+connections, so `bgpd`'s connects fail and FRR's own backoff applies again. The hold-down time
+follows the same steps as FRR: it starts at the row's `min-retry`, grows by half after each
+consecutive failure, is capped at `max-retry`, and resets once a TLS session stays up for at least
+`min-retry`. Keeping the port bound also stops another process from taking it during hold-down.
 
 ### 2.2 Design Options
 
@@ -267,7 +276,15 @@ connects to loopback.
 | `verify_server` | `true` | `false` skips identity and chain checks; for lab use only |
 | `handshake_timeout` | 10 | Seconds to complete TCP connect and TLS handshake (1-60) |
 | `session_resumption` | `true` | Use TLS 1.3 session tickets when reconnecting |
-| `relay_port_range` | `50100-50163` | Ports the CLI picks `relay_port` from; must not overlap the kernel's ephemeral port range |
+| `relay_port_range` | `21790-21853` | Ports the CLI picks `relay_port` from; must be within 1024-32767, below the ephemeral port range (see below) |
+
+The relay ports must never be handed out as ephemeral source ports, or a local outgoing connection
+could take a relay port before `bmp-tlsd` binds it. SONiC sets the ephemeral range to
+`32768-50001` in the host namespace, but the per-ASIC namespaces on multi-ASIC systems keep the Linux
+default of `32768-60999`. The default range is below both. As a second safeguard, the BGP
+container's start script adds `relay_port_range` to `net.ipv4.ip_local_reserved_ports` in the
+namespace where `bgpd` runs, keeping any ports already reserved there, and updates it when the
+range changes.
 
 #### 2.3.4 YANG Constraints
 
@@ -275,6 +292,7 @@ Additions to `sonic-bmp.yang`:
 
 - `transport=tls` ⇒ `tls_profile_id` on the row, or `BMP_TLS|global` `tls_profile_id` is set
 - `transport=tls` ⇒ `relay_port` is set and unique across all `BMP_TARGET_COLLECTOR` rows
+- `relay_port_range` is within 1024-32767
 - `transport=tls` ⇒ the collector `ip` is not a loopback address
 - `server_id` must start with `dns:` or `ip:`
 - `tls_profile_id` uses the shared `ssl-profile-id` type from the syslog over TLS work, and is not `.`
@@ -305,7 +323,7 @@ Additions to `sonic-bmp.yang`:
             "transport": "tls",
             "server_id": "dns:bmp-collector-1.example.net",
             "vrf": "mgmt",
-            "relay_port": "50101",
+            "relay_port": "21791",
             "min-retry": "30000",
             "max-retry": "720000"
         }
@@ -327,7 +345,7 @@ bmp targets prod
  bmp monitor ipv4 unicast pre-policy
  bmp monitor ipv4 unicast loc-rib
  bmp connect 192.0.2.10 port 5000 min-retry 30000 max-retry 720000
- bmp connect 127.0.0.1 port 50101 min-retry 30000 max-retry 720000
+ bmp connect 127.0.0.1 port 21791 min-retry 30000 max-retry 720000
 ```
 
 #### 2.3.6 STATE_DB Tables
@@ -335,15 +353,16 @@ bmp targets prod
 | Table | Key | Main Fields |
 |-------|-----|-------------|
 | `BMP_TLS_STATE` | `global` | `daemon_state`, `profile_state`, `client_cert_not_after`, `revocation_mode`, `crl_cached` |
-| `BMP_TLS_COLLECTOR_STATE` | `<target>\|<ip>\|<port>` | `oper_state`, `failure_reason`, `last_error`, `tls_version`, `cipher`, `peer_subject`, `peer_cert_not_after`, `resumed`, `last_up`, `last_down`, counters |
+| `BMP_TLS_COLLECTOR_STATE` | `<target>\|<ip>\|<port>` | `oper_state`, `failure_reason`, `last_error`, `holddown_until`, `tls_version`, `cipher`, `peer_subject`, `peer_cert_not_after`, `resumed`, `last_up`, `last_down`, counters |
 
-`oper_state` is one of `idle` (no session from `bgpd`), `connecting`, `handshaking`, `up` or
-`down`. `failure_reason` is one of `NONE`, `profile_missing`, `profile_incomplete`,
+`oper_state` is one of `idle` (no session from `bgpd`), `connecting`, `handshaking`, `up`,
+`holddown` (relay port not listening after a collector failure; `holddown_until` gives the end time)
+or `down`. `failure_reason` is one of `NONE`, `profile_missing`, `profile_incomplete`,
 `connect_failed`, `handshake_failed`, `cert_verify_failed`, `identity_mismatch`, `revoked`,
 `revocation_unknown`, `peer_closed`, `bgpd_closed`.
 
-Counters: `handshakes`, `handshake_failures`, `resumptions`, `bytes_tx`, `bytes_rx_discarded`,
-`sessions_closed_by_peer`.
+Counters: `handshakes`, `handshake_failures`, `resumptions`, `holddowns`, `bytes_tx`,
+`bytes_rx_discarded`, `sessions_closed_by_peer`.
 
 `bmp-tlsd` clears its rows when it starts and when it stops.
 
@@ -403,13 +422,14 @@ cannot send that collector's BMP in cleartext (F-4).
 | Process management | `supervisord` program in the BGP container, started only when at least one collector has `transport=tls`; restarted automatically |
 | Configuration | Subscribes to `BMP_TARGET_COLLECTOR` (TLS rows only) and `BMP_TLS`; changes apply without restart |
 | Listeners | One listener on `127.0.0.1:<relay_port>` for each TLS collector; accepts one connection at a time and rejects others |
+| Hold-down | After a collector-side failure (connect, handshake, certificate, identity, revocation, or a session that ends within `min-retry`), the relay port stays bound but stops listening for the hold-down time, so `bgpd`'s retries are refused and back off (2.1) |
 | Outbound connection | Opened when `bgpd` connects to the relay port. Bound to the collector's VRF (`SO_BINDTODEVICE` for `mgmt`), source address from `source-interface` if set |
 | TLS | TLS 1.3 only, no early data, mTLS with the SSL profile, SNI, RFC 9525 identity check against `server_id` (no CN fallback) |
 | Revocation | CRLs fetched from the collector certificate's CDPs in the collector's VRF and cached in `/var/cache/bmp-tlsd/crl`; checked before any BMP data is sent. On each CRL refresh, open sessions are rechecked, and a session whose collector certificate is now revoked is closed |
 | Certificate expiry | A session is closed when the collector's certificate reaches `notAfter` |
 | Relay | Reads BMP from loopback only while the TLS side can accept more data, so backpressure reaches `bgpd` (C-5). Bytes from the collector are TLS records only; any BMP-level data received is discarded and counted, as `bgpd` does today |
-| Session resumption | Tickets cached per collector; a resumed session still passes the revocation check |
-| Certificate rotation | Profile files reloaded when they change or on `config bmp tls profile reload`; new sessions use the new certificate, existing sessions continue |
+| Session resumption | Tickets cached per collector and tagged with the SSL profile version that created them. A resumed TLS 1.3 session does not send the switch certificate again, so the collector keeps the identity from the original session; tickets therefore never outlive the profile. A ticket is used only until the earlier of its `ticket_lifetime` and the switch certificate's `notAfter`. A resumed session still passes the revocation check against the collector certificate saved with the session |
+| Certificate rotation | Profile files reloaded when they change or on `config bmp tls profile reload`; each reload creates a new TLS context and a new profile version. Cached tickets of every collector using that profile are discarded, and tickets that open sessions on the old profile receive later are not stored. New sessions use the new certificate with a full handshake; existing sessions continue |
 | Logging | Syslog, one line per state change with the failure reason |
 | Hardening | Runs as a non-root user with read access to the SSL profile; only `CAP_NET_RAW` for VRF binding |
 
@@ -436,9 +456,11 @@ cannot send that collector's BMP in cleartext (F-4).
 
 1. `show bmp tls collectors`: `oper_state` and `failure_reason` show whether the problem is the
    connection, handshake, certificate, identity, revocation or SSL profile.
-2. `oper_state=idle`: `bgpd` is not connected to the relay. Check `show bmp` in `vtysh` for the
+2. `oper_state=holddown`: the last attempt failed for the reason in `failure_reason`, and the relay
+   refuses `bgpd` until `holddown_until`.
+3. `oper_state=idle`: `bgpd` is not connected to the relay. Check `show bmp` in `vtysh` for the
    `127.0.0.1:<relay_port>` collector and its retry timer.
-3. `oper_state=up` but the collector sees nothing usable: compare `bytes_tx` over time, and check
+4. `oper_state=up` but the collector sees nothing usable: compare `bytes_tx` over time, and check
    the collector's own logs for sysName mapping or authorization rejects.
 
 ### 2.5 Session Lifecycle
@@ -451,15 +473,16 @@ cannot send that collector's BMP in cleartext (F-4).
 3. TLS 1.3 handshake as client, with mTLS, then chain, revocation and identity checks.
 4. On success, `bmp-tlsd` starts relaying. The first bytes the collector receives are `bgpd`'s
    Initiation message, followed by Peer Up messages and the route dump.
-5. On failure, `bmp-tlsd` closes the loopback connection, records `failure_reason`, and does nothing
-   more. `bgpd` retries after `min-retry`, backing off up to `max-retry`.
+5. On failure, `bmp-tlsd` closes the loopback connection, records `failure_reason`, and puts the
+   collector into hold-down. `bgpd`'s retries are refused until the hold-down ends, so both
+   `bgpd` and `bmp-tlsd` back off from `min-retry` towards `max-retry`.
 
 #### 2.5.2 Termination
 
 | Event | Action |
 |-------|--------|
 | `bgpd` closes the loopback connection (collector removed, BGP restart) | `bmp-tlsd` relays any remaining bytes, including a Termination message if `bgpd` sent one, sends TLS `close_notify` and closes TCP |
-| Collector closes, or TLS or TCP error | `bmp-tlsd` closes the loopback connection; `bgpd` treats it as a lost session and reconnects with full resync |
+| Collector closes, or TLS or TCP error | `bmp-tlsd` closes the loopback connection; `bgpd` treats it as a lost session and reconnects with full resync. If the session lasted less than `min-retry`, the collector also enters hold-down |
 | Collector certificate revoked or expired during the session | As above, with `failure_reason=revoked` or `cert_verify_failed` |
 | `bmp-tlsd` restarts | All loopback connections drop; `bgpd` reconnects every TLS collector after `min-retry` |
 
@@ -485,9 +508,9 @@ always needs an explicit operator action (F-4).
 Operator → install SSL profile in /etc/sonic/ssl-certs/<id>/
          → config bmp tls profile <id>
          → config bmp collector add prod 198.51.100.20 11019 --transport tls --server-id dns:...
-             (CLI checks the profile is complete and assigns relay_port 50101)
-         → frrcfgd adds: bmp connect 127.0.0.1 port 50101 ...
-         → bmp-tlsd starts listening on 127.0.0.1:50101
+             (CLI checks the profile is complete and assigns relay_port 21791)
+         → frrcfgd adds: bmp connect 127.0.0.1 port 21791 ...
+         → bmp-tlsd starts listening on 127.0.0.1:21791
          → bgpd connects; bmp-tlsd brings up TLS to the collector
          → collector receives Initiation, Peer Up, route dump
 ```
@@ -500,7 +523,9 @@ after `min-retry`. See [Open Questions](#6-open-questions).
 ```
 Collector unreachable or certificate rejected
          → bmp-tlsd records failure_reason, closes the loopback connection
-         → bgpd retries with min-retry / max-retry backoff
+         → relay port enters hold-down: bound, not listening
+         → bgpd's retries are refused, so FRR backs off from min-retry towards max-retry
+         → hold-down ends; the next bgpd retry reaches the relay
          → other collectors are not affected
          → nothing is ever sent to the collector without TLS
 ```
@@ -510,7 +535,8 @@ Collector unreachable or certificate rejected
 ```
 Operator or Certz replaces cert.pem / key.pem in the SSL profile
          → config bmp tls profile reload (or file change detected)
-         → new TLS sessions present the new certificate
+         → cached session tickets from the old profile are discarded
+         → new TLS sessions do a full handshake and present the new certificate
          → existing sessions continue; sonic-clear bmp tls session moves one now
 ```
 
@@ -550,6 +576,9 @@ Operator or Certz replaces cert.pem / key.pem in the SSL profile
 - **Long-lived sessions:** BMP sessions can last months. Revoked or expired collector certificates
   end the session (2.4.3), and a rotated switch certificate can be applied with
   `sonic-clear bmp tls session`.
+- **Session resumption and rotation:** a resumed TLS 1.3 session carries the identity of the
+  original handshake. Discarding tickets on every profile change (2.4.3) ensures a rotated or
+  replaced switch certificate is always presented on the next session.
 - **Collector authorization:** the collector decides which switch certificates it accepts and how
   they map to the BMP Initiation sysName; this is collector configuration, not part of this design.
 
@@ -611,6 +640,9 @@ mixed-collector and migration tests.
 | Revocation modes | `require` refuses without a CRL; `best-effort` and `disable` accept |
 | Revocation during a session | Session closed after the CRL refresh |
 | Collector restart | `bgpd` reconnects and resyncs |
+| Collector down for a long time | Relay enters hold-down; `bgpd` and `bmp-tlsd` retry intervals grow from `min-retry` to `max-retry` instead of repeating every `min-retry` |
+| Relay ports | `relay_port_range` is listed in `ip_local_reserved_ports` in every namespace running `bgpd`; no local connection is given a relay port as its source port |
+| Certificate rotation with resumption enabled | After `config bmp tls profile reload` and `sonic-clear bmp tls session`, the reconnect does a full handshake and the collector sees the new switch certificate |
 | Mixed collectors | TCP and TLS collectors in the same target both receive data; a TLS failure does not affect the TCP collector |
 | Migration | TCP and TLS rows for the same collector coexist; deleting the TCP row leaves TLS running |
 | Management VRF, source interface | TLS session uses the configured VRF and source address |
