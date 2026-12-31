@@ -406,7 +406,7 @@ PR's CLI once it is merged.
 | `transport=tcp` | Unchanged from PR #2366 |
 | `transport=tls` | Render `bmp connect 127.0.0.1 port <relay_port> min-retry <min> max-retry <max>`, without `source-interface` |
 | Row added or deleted | Add or remove the `bmp connect` line, as for TCP collectors |
-| TLS field changed (`tls_profile_id`, `server_id`, `sni`, `vrf`, `source-interface`) | No FRR change; `bmp-tlsd` applies it to the next TLS session |
+| TLS field changed (`tls_profile_id`, `server_id`, `sni`, `vrf`, `source-interface`) | No FRR change; `bmp-tlsd` applies it to the next TLS session, and discards cached session tickets that were issued under the old `tls_profile_id`, `server_id` or `sni` |
 | `relay_port` changed | Remove the old `bmp connect` line and add the new one; the session resets |
 
 The FRR rendering for a TLS row never contains the collector's address, so a configuration error
@@ -425,10 +425,10 @@ cannot send that collector's BMP in cleartext (F-4).
 | Hold-down | After a collector-side failure (connect, handshake, certificate, identity, revocation, or a session that ends within `min-retry`), the relay port stays bound but stops listening for the hold-down time, so `bgpd`'s retries are refused and back off (2.1) |
 | Outbound connection | Opened when `bgpd` connects to the relay port. Bound to the collector's VRF (`SO_BINDTODEVICE` for `mgmt`), source address from `source-interface` if set |
 | TLS | TLS 1.3 only, no early data, mTLS with the SSL profile, SNI, RFC 9525 identity check against `server_id` (no CN fallback) |
-| Revocation | CRLs fetched from the collector certificate's CDPs in the collector's VRF and cached in `/var/cache/bmp-tlsd/crl`; checked before any BMP data is sent. On each CRL refresh, open sessions are rechecked, and a session whose collector certificate is now revoked is closed |
+| Revocation | CRLs fetched from the collector certificate's CDPs in the collector's VRF and cached in `/var/cache/bmp-tlsd/crl`; checked before any BMP data is sent. Each CRL is refreshed before its `nextUpdate`. On each refresh, open sessions are rechecked, and a session whose collector certificate is now revoked is closed. If refresh fails and a CRL passes `nextUpdate` without a valid replacement, then with `revocation_mode=require` every session that depends on that CRL is closed with `failure_reason=revocation_unknown` and enters hold-down, and new sessions are refused until a valid CRL is fetched; with `best-effort` the sessions stay up and a warning is logged |
 | Certificate expiry | A session is closed when the collector's certificate reaches `notAfter` |
 | Relay | Reads BMP from loopback only while the TLS side can accept more data, so backpressure reaches `bgpd` (C-5). Bytes from the collector are TLS records only; any BMP-level data received is discarded and counted, as `bgpd` does today |
-| Session resumption | Tickets cached per collector and tagged with the SSL profile version that created them. A resumed TLS 1.3 session does not send the switch certificate again, so the collector keeps the identity from the original session; tickets therefore never outlive the profile. A ticket is used only until the earlier of its `ticket_lifetime` and the switch certificate's `notAfter`. A resumed session still passes the revocation check against the collector certificate saved with the session |
+| Session resumption | Tickets cached per collector and tagged with the SSL profile version and the collector's verification policy (`server_id`, `sni`, `verify_server`, `revocation_mode` and the trust anchors) that applied when they were issued. A ticket whose tags differ from the current settings is discarded, because a resumed TLS 1.3 session reuses the authentication of the original handshake on both sides: the switch certificate is not sent again, and OpenSSL restores the earlier verification result instead of verifying again. A ticket is used only until the earlier of its `ticket_lifetime` and the switch certificate's `notAfter`. Before relaying on a resumed session, `bmp-tlsd` also checks the collector certificate saved with the session against the current `server_id` and the current CRL, and closes the session if either check fails |
 | Certificate rotation | Profile files reloaded when they change or on `config bmp tls profile reload`; each reload creates a new TLS context and a new profile version. Cached tickets of every collector using that profile are discarded, and tickets that open sessions on the old profile receive later are not stored. New sessions use the new certificate with a full handshake; existing sessions continue |
 | Logging | Syslog, one line per state change with the failure reason |
 | Hardening | Runs as a non-root user with read access to the SSL profile; only `CAP_NET_RAW` for VRF binding |
@@ -571,7 +571,8 @@ Operator or Certz replaces cert.pem / key.pem in the SSL profile
   no plaintext path to collectors.
 - **Private keys:** stay in the SSL profile directory, readable only by `bmp-tlsd`'s group; never in
   CONFIG_DB or techsupport.
-- **Revocation:** `require` is the default, so a missing CRL keeps the session down. Operators who
+- **Revocation:** `require` is the default, so a missing or expired CRL keeps the session down,
+  including a session that is already up when its CRL passes `nextUpdate` without a replacement. Operators who
   cannot publish CRLs reachable from the switch must choose `best-effort` or `disable` explicitly.
 - **Long-lived sessions:** BMP sessions can last months. Revoked or expired collector certificates
   end the session (2.4.3), and a rotated switch certificate can be applied with
@@ -639,6 +640,8 @@ mixed-collector and migration tests.
 | Untrusted switch certificate | Collector rejects; `bgpd` retries with backoff |
 | Revocation modes | `require` refuses without a CRL; `best-effort` and `disable` accept |
 | Revocation during a session | Session closed after the CRL refresh |
+| CRL server unreachable past `nextUpdate` | With `require`, sessions that depend on the expired CRL close with `revocation_unknown` and stay down until a valid CRL is fetched; with `best-effort`, they stay up and a warning is logged |
+| `server_id` changed with resumption enabled | Cached tickets are discarded; the reconnect does a full handshake and a collector that doesn't match the new `server_id` is rejected with `identity_mismatch` |
 | Collector restart | `bgpd` reconnects and resyncs |
 | Collector down for a long time | Relay enters hold-down; `bgpd` and `bmp-tlsd` retry intervals grow from `min-retry` to `max-retry` instead of repeating every `min-retry` |
 | Relay ports | `relay_port_range` is listed in `ip_local_reserved_ports` in every namespace running `bgpd`; no local connection is given a relay port as its source port |
