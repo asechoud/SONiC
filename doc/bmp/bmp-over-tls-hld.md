@@ -185,11 +185,11 @@ sequenceDiagram
 |    target "prod"                                                 |
 |      collector 192.0.2.10:5000  tcp ---------------------------------> plain BMP collector
 |      collector 198.51.100.20:11019 tls                           |
-|        rendered as: bmp connect 127.0.0.1 port 21791             |
+|        rendered as: bmp connect 127.0.0.1 port 961               |
 |              |                                                   |
 |              | plain BMP on loopback                             |
 |              v                                                   |
-|  bmp-tlsd  127.0.0.1:21791 ---- TLS 1.3, mTLS -------------------------> BMPS collector
+|  bmp-tlsd  127.0.0.1:961 ------ TLS 1.3, mTLS -------------------------> BMPS collector
 |              |                                                   |   198.51.100.20:11019
 |              +--> STATE_DB  BMP_TLS_COLLECTOR_STATE              |
 +------------------------------------------------------------------+
@@ -277,15 +277,18 @@ connects to loopback.
 | `verify_server` | `true` | `false` skips identity and chain checks; for lab use only |
 | `handshake_timeout` | 10 | Seconds to complete TCP connect and TLS handshake (1-60) |
 | `session_resumption` | `true` | Use TLS 1.3 session tickets when reconnecting |
-| `relay_port_range` | `21790-21853` | Ports the CLI picks `relay_port` from; must be within 1024-32767, below the ephemeral port range (see below) |
+| `relay_port_range` | `960-1023` | Ports the CLI picks `relay_port` from; must be within 1-1023, the privileged ports (see below) |
 
-The relay ports must never be handed out as ephemeral source ports, or a local outgoing connection
-could take a relay port before `bmp-tlsd` binds it. SONiC sets the ephemeral range to
-`32768-50001` in the host namespace, but the per-ASIC namespaces on multi-ASIC systems keep the Linux
-default of `32768-60999`. The default range is below both. As a second safeguard, the BGP
-container's start script adds `relay_port_range` to `net.ipv4.ip_local_reserved_ports` in the
-namespace where `bgpd` runs, keeping any ports already reserved there, and updates it when the
-range changes.
+Relay ports are privileged ports, which only root or a process with `CAP_NET_BIND_SERVICE` can
+bind. An unprivileged local process therefore can never bind a relay port and pose as the relay to
+receive `bgpd`'s BMP, whether `bmp-tlsd` is running, restarting or failed. Privileged ports are also
+outside every ephemeral port range, so no local outgoing connection can be given one as its source
+port.
+
+This depends on `net.ipv4.ip_unprivileged_port_start` being at least 1024 in the namespace where
+`bgpd` runs, which is the Linux default; some container runtimes lower it in namespaces they create.
+The BGP container's start script checks it before `supervisord` starts any program and raises it to
+1024 if it is lower. If it cannot, `bmp-tlsd` starts no relay and reports `relay_unprotected`.
 
 #### 2.3.4 YANG Constraints
 
@@ -293,7 +296,7 @@ Additions to `sonic-bmp.yang`:
 
 - `transport=tls` ⇒ `tls_profile_id` on the row, or `BMP_TLS|global` `tls_profile_id` is set
 - `transport=tls` ⇒ `relay_port` is set and unique across all `BMP_TARGET_COLLECTOR` rows
-- `relay_port_range` is within 1024-32767
+- `relay_port_range` is within 1-1023
 - `transport=tls` ⇒ the collector `ip` is not a loopback address
 - `server_id` must start with `dns:` or `ip:`
 - `tls_profile_id` uses the shared `ssl-profile-id` type from the syslog over TLS work, and is not `.`
@@ -324,7 +327,7 @@ Additions to `sonic-bmp.yang`:
             "transport": "tls",
             "server_id": "dns:bmp-collector-1.example.net",
             "vrf": "mgmt",
-            "relay_port": "21791",
+            "relay_port": "961",
             "min-retry": "30000",
             "max-retry": "720000"
         }
@@ -346,7 +349,7 @@ bmp targets prod
  bmp monitor ipv4 unicast pre-policy
  bmp monitor ipv4 unicast loc-rib
  bmp connect 192.0.2.10 port 5000 min-retry 30000 max-retry 720000
- bmp connect 127.0.0.1 port 21791 min-retry 30000 max-retry 720000
+ bmp connect 127.0.0.1 port 961 min-retry 30000 max-retry 720000
 ```
 
 #### 2.3.6 STATE_DB Tables
@@ -361,7 +364,7 @@ bmp targets prod
 `holddown` (relay port not listening after a collector failure; `holddown_until` gives the end time)
 or `down`. `failure_reason` is one of `NONE`, `profile_missing`, `profile_incomplete`,
 `connect_failed`, `handshake_failed`, `cert_verify_failed`, `identity_mismatch`, `revoked`,
-`revocation_unknown`, `peer_closed`, `bgpd_closed`.
+`revocation_unknown`, `peer_closed`, `bgpd_closed`, `relay_unavailable`, `relay_unprotected`.
 
 Counters: `handshakes`, `handshake_failures`, `resumptions`, `holddowns`, `bytes_tx`,
 `bytes_rx_discarded`, `sessions_closed_by_peer`, `rejected_local` (relay connections refused
@@ -423,11 +426,17 @@ components that know when FRR's configuration has changed, so they own the `BMP_
 STATE_DB and apply this order:
 
 1. **Add:** write `BMP_TLS_RELAY|<relay_port>` with `owner=<collector key>` and `state=reserved`;
-   wait until `bmp-tlsd` reports the relay listening in `BMP_TLS_COLLECTOR_STATE` (at most 5
-   seconds); add the `bmp connect` line; set `state=active`.
+   wait until `bmp-tlsd` reports the relay listening in `BMP_TLS_COLLECTOR_STATE`, and confirm with
+   `NETLINK_SOCK_DIAG` that the listening socket on `127.0.0.1:<relay_port>` belongs to
+   `bmp-tlsd`'s user; only then add the `bmp connect` line and set `state=active`. There is no
+   timeout fallback: until both checks pass, FRR has no `bmp connect` line for the collector, and
+   its state shows `failure_reason=relay_unavailable`.
 2. **Delete:** remove the `bmp connect` line from FRR; then delete `BMP_TLS_RELAY|<relay_port>`.
 3. **Reuse:** a relay port is never written with a new `owner` while an entry with a different
    owner exists. A conflicting add waits until the earlier delete has completed.
+4. **`bmp-tlsd` stops:** when `bmp-tlsd`'s `daemon_state` leaves `running`, remove the `bmp
+   connect` lines of all TLS collectors and set their entries back to `reserved`. When it is running
+   again, each collector goes through the Add checks before its line returns.
 
 `bgpcfgd` rebuilds the table from the rendered configuration when the BGP container starts, so no
 entry outlives the FRR configuration it describes.
@@ -452,7 +461,7 @@ entry outlives the FRR configuration it describes.
 | Session resumption | Tickets cached per collector and tagged with the SSL profile version and the collector's verification policy (`server_id`, `sni`, `verify_server`, `revocation_mode` and the trust anchors) that applied when they were issued. A ticket whose tags differ from the current settings is discarded, because a resumed TLS 1.3 session reuses the authentication of the original handshake on both sides: the switch certificate is not sent again, and OpenSSL restores the earlier verification result instead of verifying again. A ticket is used only until the earlier of its `ticket_lifetime` and the switch certificate's `notAfter`. Before relaying on a resumed session, `bmp-tlsd` also checks the collector certificate saved with the session against the current `server_id` and the current CRL, and closes the session if either check fails |
 | Certificate rotation | Profile files reloaded when they change or on `config bmp tls profile reload`; each reload creates a new TLS context and a new profile version. Cached tickets of every collector using that profile are discarded, and tickets that open sessions on the old profile receive later are not stored. New sessions use the new certificate with a full handshake; existing sessions continue |
 | Logging | Syslog, one line per state change with the failure reason |
-| Hardening | Runs as a non-root user with read access to the SSL profile; only `CAP_NET_RAW` for VRF binding |
+| Hardening | Runs as a non-root user with read access to the SSL profile; only `CAP_NET_RAW` for VRF binding and `CAP_NET_BIND_SERVICE` for the privileged relay ports |
 
 #### 2.4.4 Image Build and Container (`sonic-buildimage`)
 
@@ -535,17 +544,17 @@ always needs an explicit operator action (F-4).
 Operator → install SSL profile in /etc/sonic/ssl-certs/<id>/
          → config bmp tls profile <id>
          → config bmp collector add prod 198.51.100.20 11019 --transport tls --server-id dns:...
-             (CLI checks the profile is complete and assigns relay_port 21791)
-         → frrcfgd writes BMP_TLS_RELAY|21791 owner=prod|198.51.100.20|11019 state=reserved
-         → bmp-tlsd starts listening on 127.0.0.1:21791 and reports it in STATE_DB
-         → frrcfgd adds: bmp connect 127.0.0.1 port 21791 ...; sets state=active
+             (CLI checks the profile is complete and assigns relay_port 961)
+         → frrcfgd writes BMP_TLS_RELAY|961 owner=prod|198.51.100.20|11019 state=reserved
+         → bmp-tlsd starts listening on 127.0.0.1:961 and reports it in STATE_DB
+         → frrcfgd adds: bmp connect 127.0.0.1 port 961 ...; sets state=active
          → bgpd connects; bmp-tlsd brings up TLS to the collector
          → collector receives Initiation, Peer Up, route dump
 ```
 
-Because `frrcfgd` waits for the relay to listen before adding the `bmp connect` line, `bgpd`'s first
-connect normally succeeds. If `bmp-tlsd` doesn't report within 5 seconds, the line is added anyway
-and `bgpd` retries after `min-retry`.
+Because `frrcfgd` waits for `bmp-tlsd`'s own listener before adding the `bmp connect` line,
+`bgpd`'s first connect normally succeeds. If the relay never comes up, the line is never added, so
+`bgpd` cannot connect to a listener that `bmp-tlsd` does not own.
 
 #### 2.6.2 Collector Failure
 
@@ -597,10 +606,12 @@ Operator or Certz replaces cert.pem / key.pem in the SSL profile
   Two independent controls prevent this (F-13): `bmp-tlsd` accepts a relay connection only if the
   connecting socket belongs to the `frr` user (2.4.3), and a firewall rule installed before any
   relay listens rejects connections to the relay ports from other users (2.4.4).
-- **Relay port impersonation:** while `bmp-tlsd` is not running, its relay ports are free, and a
-  local process could bind one and receive `bgpd`'s BMP in cleartext. `supervisord` restarts
-  `bmp-tlsd` at once, which keeps the window short; closing it fully is listed in
-  [Open Questions](#6-open-questions).
+- **Relay port impersonation:** a local process that bound a relay port could receive `bgpd`'s BMP
+  in cleartext. Three controls prevent it: relay ports are privileged, so unprivileged processes
+  cannot bind them at any time, including while `bmp-tlsd` restarts (2.3.3); `frrcfgd` adds a `bmp
+  connect` line only after confirming that `bmp-tlsd` owns the listening socket; and it removes the
+  lines while `bmp-tlsd` is not running (2.4.2). A process that runs as root is outside this threat
+  model, as it can already read the switch's private key.
 - **No fallback:** a TLS collector's address never appears in FRR configuration, and `bmp-tlsd` has
   no plaintext path to collectors.
 - **Private keys:** stay in the SSL profile directory, readable only by `bmp-tlsd`'s group; never in
@@ -642,8 +653,8 @@ Operator or Certz replaces cert.pem / key.pem in the SSL profile
 |---|----------|-----------------|
 | 1 | Should `bmp-tlsd` run in the BGP container or as a host service per namespace? | BGP container: shares the namespace and lifecycle of `bgpd`. Cost: the SSL profile directory is mounted into the container |
 | 2 | Should `relay_port` be visible in CONFIG_DB, or derived internally? | Visible: rendering by `bgpcfgd`/`frrcfgd` and listening by `bmp-tlsd` stay consistent without shared state, and it is easy to debug |
-| 3 | How to avoid the startup race where `bgpd` connects before `bmp-tlsd` listens? | Resolved by the relay port ownership order in 2.4.2: `frrcfgd` adds the `bmp connect` line only after `bmp-tlsd` reports the relay listening, with a 5-second limit |
-| 4 | How to stop a local process from binding a relay port while `bmp-tlsd` is down, and receiving `bgpd`'s BMP? | Connections *to* the relay are now restricted to `bgpd`'s user (F-13). For the reverse case, options are a relay range below 1024, which only privileged processes can bind (`bmp-tlsd` would need `CAP_NET_BIND_SERVICE`), or having `frrcfgd` remove TLS collectors' `bmp connect` lines while `bmp-tlsd` is not running |
+| 3 | How to avoid the startup race where `bgpd` connects before `bmp-tlsd` listens? | Resolved by the relay port ownership order in 2.4.2: `frrcfgd` adds the `bmp connect` line only after `bmp-tlsd` is listening and owns the relay socket |
+| 4 | How to stop a local process from binding a relay port and receiving `bgpd`'s BMP? | Resolved: relay ports are privileged (2.3.3), and `frrcfgd` checks listener ownership and removes TLS collectors' `bmp connect` lines while `bmp-tlsd` is down (2.4.2) |
 | 5 | Share the TLS client code with TACACS+ over TLS and syslog over TLS? | Yes, as a small common library in `sonic-buildimage` |
 
 ---
@@ -678,7 +689,8 @@ mixed-collector and migration tests.
 | `server_id` changed with resumption enabled | Cached tickets are discarded; the reconnect does a full handshake and a collector that doesn't match the new `server_id` is rejected with `identity_mismatch` |
 | Collector restart | `bgpd` reconnects and resyncs |
 | Collector down for a long time | Relay enters hold-down; `bgpd` and `bmp-tlsd` retry intervals grow from `min-retry` to `max-retry` instead of repeating every `min-retry` |
-| Relay ports | `relay_port_range` is listed in `ip_local_reserved_ports` in every namespace running `bgpd`; no local connection is given a relay port as its source port |
+| Relay ports | An unprivileged process cannot bind a relay port, with `bmp-tlsd` running, stopped or restarting. If a relay port is already held by another process, `frrcfgd` does not add the `bmp connect` line and the collector shows `relay_unavailable`. While `bmp-tlsd` is stopped, FRR has no `bmp connect` lines for TLS collectors |
+| Unprivileged port start | With `ip_unprivileged_port_start` lowered in `bgpd`'s namespace, the start script raises it to 1024; if it cannot, no relay starts and `relay_unprotected` is reported |
 | Relay access control | A process running as another user cannot connect to a relay port, with `bmp-tlsd` running, stopped or restarting; `bgpd`'s session is not affected, and `rejected_local` counts refusals that reach `bmp-tlsd` |
 | Relay port reuse | Delete collector A and add collector B with A's relay port in one GCU patch: B's relay listens only after A's `bmp connect` line is gone from FRR, and A's target never reaches B's collector |
 | Certificate rotation with resumption enabled | After `config bmp tls profile reload` and `sonic-clear bmp tls session`, the reconnect does a full handshake and the collector sees the new switch certificate |
